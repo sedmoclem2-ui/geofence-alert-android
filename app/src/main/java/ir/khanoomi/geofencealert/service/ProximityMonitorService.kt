@@ -170,6 +170,10 @@ class ProximityMonitorService : Service() {
                     acquireMonitorWakeLock()
                     WakeupReceiver.schedule(this@ProximityMonitorService)
                     ensureLoopRunning()
+                    // پس از مرگ فرایند، نقشه armed خالی است و tickDue هیچ کاری
+                    // نمی‌کند؛ با coarseArmPass دوباره مسلح کن (با منطق جبرانی
+                    // تطبیق سفر، ورودِ در خواب Doze بلعیده نمی‌شود بلکه هشدار می‌زند).
+                    if (armed.isEmpty()) coarseArmPass()
                     tickDue()
                 } catch (e: Exception) {
                     Log.e(TAG, "wakeup check failed", e)
@@ -254,6 +258,27 @@ class ProximityMonitorService : Service() {
             return
         }
         val now = System.currentTimeMillis()
+        // خودترمیمی پرچم‌های هشدار کهنه (فقط یک بار در هر شروع فرایند):
+        // در فرایند تازه هیچ هشداری در حال پخش نیست، پس هر isAlerting=true
+        // کهنه است و پاک می‌شود تا ورودهای بعدی رد نشوند. شناسه محدوده‌هایی
+        // که هشدارشان در حال پخش بود نگه داشته می‌شود تا اگر هنوز داخل‌اند،
+        // هشدارشان در تطبیق سفر از سر گرفته شود.
+        val wasAlertingIds: Set<Long>
+        if (!staleAlertingReconciled) {
+            val alerting = zones.filter { it.isAlerting }
+            wasAlertingIds = alerting.map { it.id }.toSet()
+            for (zone in alerting) {
+                try {
+                    app.zoneRepo.setAlerting(zone.id, false)
+                    Log.i(TAG, "Cleared stale isAlerting for zone ${zone.id} (fresh process)")
+                } catch (e: Exception) {
+                    Log.e(TAG, "clear stale isAlerting failed for ${zone.id}", e)
+                }
+            }
+            staleAlertingReconciled = true
+        } else {
+            wasAlertingIds = emptySet()
+        }
         for (zone in zones.filter { it.radiusMeters < PRECISE_RADIUS_THRESHOLD_M }) {
             val d = GeoMath.distanceMeters(
                 loc.latitude, loc.longitude, zone.latitude, zone.longitude
@@ -294,6 +319,68 @@ class ProximityMonitorService : Service() {
             outsideStreak.remove(zone.id)
             Log.i(TAG, "Coarse-armed polygon zone ${zone.id} (vertices=${polygon.size})")
         }
+        // تطبیق وضعیت سفر دیتابیس با مکان فعلی، برای همه محدوده‌های فعال
+        // (نه فقط armedها): اگر گوشی داخل محدوده‌ای است که سفری باز ندارد،
+        // ورود جاافتاده جبران می‌شود (هشدار)؛ اگر بیرون محدوده‌ای است که
+        // سفرش باز مانده، سفر بسته می‌شود تا ورود بعدی تازه حساب شود.
+        // این جلوی «وارد شدم و هیچ واکنشی ندیدم» را می‌گیرد که علتش ثبت
+        // بی‌صدا در همین تابع، پرچم کهنه isAlerting یا خروج ثبت‌نشده بود.
+        for (zone in zones) {
+            reconcileTrip(zone, loc, wasAlertingIds.contains(zone.id))
+        }
+    }
+
+    /**
+     * تطبیق سفر یک محدوده با مکان فعلی (تصمیم خالص در [TripReconcile]).
+     * همه گیت‌های onEnter (زمان‌بندی، سکوت، ساعات سکوت) همچنان سر جایشان
+     * هستند؛ اینجا فقط تصمیم می‌گیرد که اصلاً onEnter صدا زده شود یا نه.
+     */
+    private suspend fun reconcileTrip(zone: Zone, loc: Location, wasAlerting: Boolean) {
+        val app = applicationContext as GeofenceAlertApp
+        val isPolygon = zone.polygonJson.isNotBlank()
+        val isInside: Boolean
+        val distanceM: Double?
+        if (isPolygon) {
+            val polygon = GeoMath.normalizePolygon(GeoMath.parsePolygonJson(zone.polygonJson))
+            isInside = GeoMath.pointInPolygon(loc.latitude, loc.longitude, polygon)
+            distanceM = null
+        } else {
+            val d = GeoMath.distanceMeters(
+                loc.latitude, loc.longitude, zone.latitude, zone.longitude
+            )
+            isInside = d <= zone.radiusMeters
+            distanceM = d
+        }
+        when (
+            TripReconcile.decide(
+                isInside = isInside,
+                insideSince = zone.insideSince,
+                acknowledged = zone.alertAcknowledged,
+                wasAlerting = wasAlerting,
+                nowMillis = System.currentTimeMillis(),
+                distanceM = distanceM,
+                radiusM = if (isPolygon) null else zone.radiusMeters
+            )
+        ) {
+            TripReconcile.Action.ENTER -> {
+                Log.i(TAG, "Catch-up ENTER for zone ${zone.id} (re-arm while inside, no open trip)")
+                ZoneTransitionHandler.onEnter(this, zone)
+            }
+            TripReconcile.Action.RESUME -> {
+                Log.i(TAG, "Resuming alert for zone ${zone.id} (was alerting when process died)")
+                ZoneTransitionHandler.onEnter(this, zone)
+            }
+            TripReconcile.Action.CLOSE_TRIP -> {
+                Log.i(TAG, "Closing stale trip for zone ${zone.id} (outside, no exit recorded)")
+                try {
+                    app.zoneRepo.setInsideSince(zone.id, 0L)
+                    app.zoneRepo.setAcknowledged(zone.id, false)
+                } catch (e: Exception) {
+                    Log.e(TAG, "close stale trip failed for ${zone.id}", e)
+                }
+            }
+            TripReconcile.Action.NONE -> Unit
+        }
     }
 
     /**
@@ -319,6 +406,17 @@ class ProximityMonitorService : Service() {
                         releaseMonitorWakeLock()
                         stopSelf()
                         break
+                    }
+                    // اگر محدوده فعالی هست ولی هیچ‌کدام armed نیست (مثلاً
+                    // coarseArmPass اول به‌خاطر نرسیدن فیکس مکان ناکام ماند)،
+                    // هر ۳۰ ثانیه دوباره تلاش کن تا پایش دقیق نمیرد.
+                    try {
+                        val app = applicationContext as GeofenceAlertApp
+                        if (app.zoneRepo.getActiveZones().isNotEmpty()) {
+                            coarseArmPass()
+                        }
+                    } catch (e: Exception) {
+                        Log.e(TAG, "idle re-arm failed", e)
                     }
                     delay(IDLE_RECHECK_MS)
                     continue
@@ -563,6 +661,15 @@ class ProximityMonitorService : Service() {
 
         /** شمارنده مشاهدات پیاپی بیرون برای دیبانس خروج دقیق (zoneId → تعداد). */
         private val outsideStreak = ConcurrentHashMap<Long, Int>()
+
+        /**
+         * آیا پرچم‌های هشدار کهنه (isAlerting) پس از شروع تازه فرایند پاک
+         * شده‌اند؟ اگر فرایند هنگام پخش هشدار بمیرد، پرچم isAlerting در
+         * دیتابیس true می‌ماند و AlertDecider همه ورودهای بعدی آن محدوده
+         * را رد می‌کند؛ در فرایند تازه هیچ هشداری در حال پخش نیست، پس همه
+         * این پرچم‌ها کهنه‌اند و در اولین coarseArmPass پاک می‌شوند.
+         */
+        private var staleAlertingReconciled = false
 
         /**
          * فعال/غیرفعال کردن پایش دقیق یک محدوده (از رویداد دروازه).
